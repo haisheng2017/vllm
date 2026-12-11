@@ -1,0 +1,56 @@
+tests/model_executor/test_bailing_kda_profile.py
+  h_6ffd0766eaaa49 1-21
+tests/model_executor/test_bailing_mrope.py
+  h_6ffd0766eaaa49 16-24,186-252
+tests/model_executor/test_bailing_mrope_signed.py
+  h_6ffd0766eaaa49 1-182
+tests/model_executor/test_bailing_router.py
+  h_6ffd0766eaaa49 1-109
+tests/model_executor/test_bailing_vl_vision.py
+  h_6ffd0766eaaa49 1-327
+tests/models/kimi_k3/test_kda.py
+  h_6ffd0766eaaa49 17-20,1504-1510
+tests/transformers_utils/test_bailing_moe_v3_vl_config.py
+  h_6ffd0766eaaa49 160-183
+tests/v1/worker/test_spec_decode_embed_sharing_pp.py
+  h_6ffd0766eaaa49 87-153
+vllm/model_executor/layers/fused_moe/activation.py
+  h_6ffd0766eaaa49 274,392-393
+vllm/model_executor/layers/mamba/checkpoint.py
+  h_6ffd0766eaaa49 1-139
+vllm/model_executor/layers/mamba/kda_checkpoint.py
+  h_6ffd0766eaaa49 1-182
+vllm/model_executor/layers/rotary_embedding/bailing_mrope.py
+  h_6ffd0766eaaa49 124-125,137,231-233,272-273,275
+vllm/model_executor/models/bailing_moe_v3.py
+  h_6ffd0766eaaa49 13,37,47-53,93,635-646,766-779,1104-1107,1120-1121,1123-1143,1195-1215,1243-1245,1260
+vllm/model_executor/models/bailing_moe_v3_mtp.py
+  h_6ffd0766eaaa49 175-181
+vllm/model_executor/models/bailing_moe_v3_vl.py
+  h_6ffd0766eaaa49 24,64,203,220-225,233-248,250-269,383-386,396,447-449,488-492,503,513-516,518,521,532
+vllm/models/glm5next/nvidia/kda.py
+  h_6ffd0766eaaa49 5-6,19-21,23-26,49,168-177,353,363-366,379-381,393-396,405,409-413,432-435,437-448,619,717-720
+vllm/models/kimi_k3/nvidia/kda.py
+  h_6ffd0766eaaa49 24-27,677,691,744,747-748,1116-1123
+vllm/models/kimi_k3/nvidia/kda_metadata.py
+  h_6ffd0766eaaa49 39,391,394,411,673-679
+vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py
+  h_6ffd0766eaaa49 32,58-59,73,115-120,184-234,395-410,450-451
+vllm/third_party/flash_linear_attention/ops/kda.py
+  h_6ffd0766eaaa49 1364-1365,1405-1406,1435-1436,1465-1466,1525-1526,1546-1547
+vllm/transformers_utils/configs/bailing_moe_v3_vl.py
+  h_6ffd0766eaaa49 116,191-192
+vllm/v1/attention/backends/gdn_attn.py
+  h_6ffd0766eaaa49 11-14,55,103-105,426-432,519
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "663e8c0c09d1ad611a75c0eed5d122bb0079cbd5",
+  "prompts": {},
+  "humans": {
+    "h_6ffd0766eaaa49": {
+      "author": "haisheng2017 <30643415+haisheng2017@users.noreply.github.com>"
+    }
+  }
+}
