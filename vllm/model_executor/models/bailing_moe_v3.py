@@ -10,13 +10,13 @@ vLLM's parallel linear layers, MLA kernel, KDA kernel and fused MoE loader.
 
 import copy
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 from math import lcm
 from typing import TypeGuard
 
 import regex as re
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from einops import rearrange
 from transformers.configuration_utils import PretrainedConfig
 
@@ -34,6 +34,7 @@ from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -43,6 +44,13 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.mamba.kda_checkpoint import (
+    FlashKDAPrefillCheckpointExporter,
+    TritonKDACheckpointSpec,
+    get_triton_kda_checkpoint_buffer,
+    kda_prefill_checkpoint_alignment,
+    reserve_triton_kda_checkpoint_buffer,
+)
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFuncCalculator,
     MambaStateDtypeCalculator,
@@ -82,6 +90,7 @@ from vllm.third_party.flash_linear_attention.ops.kda import (
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from .interfaces import HasInnerState, IsHybrid, SupportsPP
 from .utils import (
@@ -623,6 +632,18 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
             num_spec=self.num_speculative_tokens,
         )
 
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
+        spec = super().get_kv_cache_spec(vllm_config)
+        assert isinstance(spec, MambaSpec)
+        checkpoint_alignment = kda_prefill_checkpoint_alignment("triton")
+        if checkpoint_alignment is None:
+            return spec
+        return replace(
+            spec,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=checkpoint_alignment,
+        )
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -742,7 +763,20 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
             prefix=f"{prefix}.o_proj",
         )
 
-        compilation_config = get_current_vllm_config().compilation_config
+        vllm_config = get_current_vllm_config()
+        self._checkpoint_exporter = FlashKDAPrefillCheckpointExporter(
+            state_len=self.conv_size - 1
+        )
+        self._triton_checkpoint_spec: TritonKDACheckpointSpec | None = None
+        if vllm_config.cache_config.mamba_cache_mode == "align":
+            self._triton_checkpoint_spec = reserve_triton_kda_checkpoint_buffer(
+                vllm_config,
+                self.local_num_heads,
+                self.head_dim,
+                self.get_state_dtype()[1],
+            )
+
+        compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
@@ -1067,6 +1101,10 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
             zero_idx = state_indices[~has_initial_state]
             recurrent_state[zero_idx] = 0
             initial_state = recurrent_state_active[state_indices].contiguous()
+            checkpoint = attn_metadata.checkpoint
+            checkpoint_state, checkpoint_offsets = get_triton_kda_checkpoint_buffer(
+                checkpoint, self._triton_checkpoint_spec, initial_state.shape[0]
+            )
             out, last_state = chunk_kda(
                 q=q,
                 k=k,
@@ -1079,7 +1117,30 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
                 safe_gate=self.safe_gate,
                 lower_bound=self.lower_bound,
                 cu_seqlens=query_start_loc,
+                checkpoint_state=checkpoint_state,
+                checkpoint_offsets=checkpoint_offsets,
             )
+            if checkpoint is not None:
+                # Q, K and V keep separate inputs and conv states, so export
+                # each window on its own; the Q call also stores the state.
+                self._checkpoint_exporter.export(
+                    checkpoint,
+                    raw_qkv=q_proj_states_non_spec,
+                    conv_state=conv_state_q,
+                    cu_seqlens=query_start_loc,
+                    recurrent_checkpoint=checkpoint_state,
+                    recurrent_state=recurrent_state_active,
+                )
+                for raw, state in (
+                    (k_proj_states_non_spec, conv_state_k),
+                    (v_proj_states_non_spec, conv_state_v),
+                ):
+                    self._checkpoint_exporter.export(
+                        checkpoint,
+                        raw_qkv=raw,
+                        conv_state=state,
+                        cu_seqlens=query_start_loc,
+                    )
             recurrent_state_active[state_indices] = last_state
         elif attn_metadata.num_decodes > 0:
             assert q is not None and k is not None and v is not None
@@ -1118,28 +1179,6 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
             core_attn_out[0, :num_actual_tokens] = out[0, :num_actual_tokens]
 
 
-class BailingMoeV3Gate(nn.Module):
-    def __init__(
-        self,
-        config: PretrainedConfig,
-        params_dtype: torch.dtype | None = None,
-    ) -> None:
-        super().__init__()
-        if params_dtype is None:
-            params_dtype = torch.float32
-        self.weight = nn.Parameter(
-            torch.empty((config.num_experts, config.hidden_size), dtype=params_dtype)
-        )
-        self.expert_bias = nn.Parameter(
-            torch.empty((config.num_experts,), dtype=torch.float32)
-        )
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return F.linear(hidden_states.to(self.weight.dtype), self.weight).to(
-            hidden_states.dtype
-        )
-
-
 class BailingMoeV3MoE(nn.Module):
     def __init__(
         self,
@@ -1153,7 +1192,27 @@ class BailingMoeV3MoE(nn.Module):
         self.top_k = config.num_experts_per_tok
         self.hidden_size = config.hidden_size
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
-        self.gate = BailingMoeV3Gate(config)
+        # Keep legacy FP32 weights unless BF16-origin router weights are
+        # explicitly selected. GateLinear supplies the device's shared GEMM
+        # implementation while preserving FP32 router logits.
+        router_weight_dtype = getattr(config, "router_weight_dtype", "float32")
+        router_dtypes = {"float32": torch.float32, "bfloat16": torch.bfloat16}
+        if router_weight_dtype not in router_dtypes:
+            raise ValueError(
+                "router_weight_dtype must be 'float32' or 'bfloat16', got "
+                f"{router_weight_dtype!r}"
+            )
+        self.gate = GateLinear(
+            input_size=config.hidden_size,
+            output_size=config.num_experts,
+            bias=False,
+            out_dtype=torch.float32,
+            params_dtype=router_dtypes[router_weight_dtype],
+            prefix=f"{prefix}.gate",
+        )
+        self.gate.expert_bias = nn.Parameter(
+            torch.empty((config.num_experts,), dtype=torch.float32)
+        )
         self.expert_swiglu_limit = _get_layer_swiglu_limit(
             getattr(config, "expert_swiglu_limit_list", None), layer_id
         )
@@ -1181,7 +1240,9 @@ class BailingMoeV3MoE(nn.Module):
             intermediate_size=config.moe_intermediate_size,
             renormalize=True,
             quant_config=quant_config,
-            activation="silu",
+            activation=(
+                "swiglustep" if self.expert_swiglu_limit is not None else "silu"
+            ),
             swiglu_limit=self.expert_swiglu_limit,
             prefix=f"{prefix}.experts",
             scoring_func="sigmoid",
@@ -1196,7 +1257,7 @@ class BailingMoeV3MoE(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.contiguous().view(-1, hidden_size)
-        router_logits = self.gate(hidden_states.to(torch.float32))
+        router_logits, _ = self.gate(hidden_states)
         hidden_states = self.experts(
             hidden_states=hidden_states, router_logits=router_logits
         )
